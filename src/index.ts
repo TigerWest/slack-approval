@@ -2,12 +2,8 @@ import * as core from "@actions/core";
 import { App, LogLevel } from "@slack/bolt";
 import { WebClient } from "@slack/web-api";
 import { ApprovalState } from "./state";
-import {
-  buildActionId,
-  composeMainMessage,
-  hasPayload,
-  readGithubRunContext,
-} from "./blocks";
+import { createApprovalMessage } from "./message";
+import { readStep } from "./step";
 import { loadConfig } from "./config";
 import { createApproveHandler, createRejectHandler } from "./handlers";
 
@@ -32,31 +28,17 @@ async function run(): Promise<void> {
     });
 
     const web = new WebClient(slack.botToken);
-
-    const ghContext = readGithubRunContext();
-    const aid = buildActionId(ghContext);
-    const buttons = { aid, uniqueStepId };
-
-    const mainMessagePayload = composeMainMessage(
-      approval.baseMessagePayload,
-      ghContext,
+    const step = readStep(uniqueStepId);
+    const message = createApprovalMessage({
+      chat: web.chat,
+      channelId: slack.channelId,
+      config: approval,
       state,
-      buttons,
-      uniqueStepId,
-    );
+      step,
+      logger: { warn: (m) => core.warning(m) },
+    });
 
-    const mainMessage = approval.baseMessageTs
-      ? await web.chat.update({
-          channel: slack.channelId,
-          ts: approval.baseMessageTs,
-          ...mainMessagePayload,
-        })
-      : await web.chat.postMessage({
-          channel: slack.channelId,
-          ...mainMessagePayload,
-        });
-
-    core.setOutput("mainMessageTs", mainMessage.ts);
+    core.setOutput("mainMessageTs", await message.publish());
 
     let resolveExit!: (code: number) => void;
     const exitCode = new Promise<number>((resolve) => {
@@ -71,13 +53,7 @@ async function run(): Promise<void> {
 
     const cancelHandler = async () => {
       try {
-        await web.chat.update({
-          ts: mainMessage.ts!,
-          channel: slack.channelId,
-          ...(hasPayload(approval.failMessagePayload)
-            ? approval.failMessagePayload
-            : mainMessagePayload),
-        });
+        await message.showCancelled();
       } catch (err) {
         core.warning(`Failed to update Slack message on cancel: ${err}`);
       }
@@ -88,14 +64,7 @@ async function run(): Promise<void> {
     process.on("SIGINT", cancelHandler);
     process.on("SIGBREAK", cancelHandler);
 
-    const handlerDeps = {
-      state,
-      mainMessage,
-      mainMessagePayload,
-      buttons,
-      approval,
-      exit: signalExit,
-    };
+    const handlerDeps = { state, message, runIdentity: step.runIdentity, exit: signalExit };
     app.action(`slack-approval-approve-${uniqueStepId}`, createApproveHandler(handlerDeps));
     app.action(`slack-approval-reject-${uniqueStepId}`, createRejectHandler(handlerDeps));
 

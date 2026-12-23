@@ -1,243 +1,125 @@
 import type { Middleware, SlackActionMiddlewareArgs, BlockButtonAction } from "@slack/bolt";
-import { ApprovalState } from "./state";
-import { ApprovalConfig } from "./config";
-import {
-  ButtonConfig,
-  hasPayload,
-  renderQueuedBlock,
-  renderRejectionBlock,
-  replaceTrailingStatusBlocks,
-} from "./blocks";
+import type { ApprovalState } from "./state";
+import type { ApprovalMessage } from "./message";
 
 type ButtonHandler = Middleware<SlackActionMiddlewareArgs<BlockButtonAction>>;
+type Kind = "approve" | "reject";
+type Logger = { info(m: string): void; warn(m: string): void; error(m: string): void };
+type EphemeralClient = { chat: { postEphemeral(args: any): Promise<unknown> } };
 
 export interface HandlerDeps {
   state: ApprovalState;
-  mainMessage: { ts?: string };
-  mainMessagePayload: { blocks: any[] } & Record<string, any>;
-  buttons: ButtonConfig;
-  approval: ApprovalConfig;
+  message: ApprovalMessage;
+  runIdentity: string;
   exit: (code: number) => void;
 }
 
-interface UserContext {
-  userId: string | undefined;
+interface Click {
+  userId: string;
   userName: string;
-  channelId: string | undefined;
+  tell(text: string): Promise<void>;
 }
 
-function extractUserContext(body: BlockButtonAction): UserContext {
-  return {
-    userId: body.user?.id,
-    userName:
-      (body.user as any)?.name ||
-      (body.user as any)?.username ||
-      "Unknown User",
-    channelId: body.channel?.id,
-  };
-}
+/** Acks, checks the click belongs to this run, and resolves who clicked. Returns null to ignore. */
+async function acceptClick(
+  args: Parameters<ButtonHandler>[0],
+  runIdentity: string,
+  kind: Kind,
+): Promise<Click | null> {
+  const { ack, action, body, client, logger } = args;
+  await ack();
 
-function validateButtonClick(
-  action: BlockButtonAction["actions"][number],
-  expectedAid: string,
-  logger: { warn: (msg: string) => void },
-  kind: "approve" | "reject",
-): boolean {
-  if (action.type !== "button") {
-    logger.warn(`Invalid ${kind === "reject" ? "reject " : ""}action type: ${action.type}`);
-    return false;
+  if (action.type !== "button" || action.value !== runIdentity) {
+    logger.warn(`Ignoring ${kind} action: type=${action.type} value=${action.value}, expected ${runIdentity}`);
+    return null;
   }
-  if (action.value !== expectedAid) {
-    logger.warn(
-      `Invalid ${kind === "reject" ? "reject " : ""}action value: ${action.value}, expected: ${expectedAid}`,
-    );
-    return false;
+
+  const userId = body.user?.id;
+  const userName = (body.user as any)?.name || (body.user as any)?.username || "Unknown User";
+  const channelId = body.channel?.id;
+  logger.info(`${kind} click from ${userName} (${userId}) in channel ${channelId}`);
+  if (!userId) {
+    logger.error(`No user ID found in ${kind} request body`);
+    return null;
   }
-  return true;
+
+  const tell = (text: string) => postEphemeral(client as EphemeralClient, channelId ?? "", userId, text, logger);
+  return { userId, userName, tell };
 }
 
-async function setQueuedState(
-  client: { chat: { update: (args: any) => Promise<any> } },
-  channelId: string,
-  ts: string,
-  blocks: any[],
-  userId: string,
-  action: "approve" | "reject",
-  logger: { warn: (msg: string) => void },
-): Promise<void> {
+async function postEphemeral(client: EphemeralClient, channel: string, user: string, text: string, logger: Logger) {
   try {
-    await client.chat.update({
-      channel: channelId,
-      ts,
-      text: "",
-      blocks: [...blocks.slice(0, -1), renderQueuedBlock(userId, action)],
-    });
-  } catch (queuedError) {
-    logger.warn(`Failed to set queued state: ${queuedError}`);
+    await client.chat.postEphemeral({ channel, user, text });
+  } catch (err) {
+    logger.error(`Failed to send ephemeral notification: ${err}`);
   }
 }
 
-async function safePostEphemeral(
-  client: { chat: { postEphemeral: (args: any) => Promise<any> } },
-  channelId: string,
-  userId: string,
-  text: string,
-  logger: { error: (msg: string) => void },
-): Promise<void> {
-  try {
-    await client.chat.postEphemeral({ channel: channelId, user: userId, text });
-  } catch (ephemeralError) {
-    logger.error(`Failed to send ephemeral notification: ${ephemeralError}`);
-  }
-}
-
-export function createApproveHandler(deps: HandlerDeps): ButtonHandler {
-  const { state, mainMessage, mainMessagePayload, buttons, approval, exit } = deps;
-
-  return async ({ ack, client, body, logger, action }) => {
+export function createApproveHandler({ state, message, runIdentity, exit }: HandlerDeps): ButtonHandler {
+  return async (args) => {
+    const { logger } = args;
+    let click: Click | null = null;
     try {
-      await ack();
+      click = await acceptClick(args, runIdentity, "approve");
+      if (!click) return;
+      const { userId, userName, tell } = click;
 
-      if (!validateButtonClick(action, buttons.aid, logger, "approve")) return;
-
-      const { userId, userName, channelId } = extractUserContext(body);
-      logger.info(`Approval request from user: ${userName} (${userId}) in channel: ${channelId}`);
-
-      if (!userId) {
-        logger.error("No user ID found in request body");
-        return;
-      }
-
-      if (state.hasApproved(userId)) {
-        logger.info(`User ${userName} (${userId}) has already approved`);
-        await safePostEphemeral(client, channelId || "", userId, "You have already approved this request.", logger);
-        return;
-      }
-
+      if (state.hasApproved(userId)) return tell("You have already approved this request.");
       if (!state.isRequired(userId)) {
-        logger.warn(`Unauthorized approval attempt by user: ${userName} (${userId})`);
-        await safePostEphemeral(client, channelId || "", userId, "You are not authorized to approve this request.", logger);
-        return;
+        logger.warn(`Unauthorized approval attempt by ${userName} (${userId})`);
+        return tell("You are not authorized to approve this request.");
       }
 
-      await setQueuedState(
-        client,
-        channelId || "",
-        mainMessage.ts || "",
-        mainMessagePayload.blocks,
-        userId,
-        "approve",
-        logger,
-      );
-
-      const approveResult = state.approve(userId);
-      logger.info(`Approval result for ${userName}: ${approveResult}`);
+      await message.showQueued(userId, "approve");
+      const result = state.approve(userId);
+      logger.info(`Approval result for ${userName}: ${result}`);
 
       try {
-        if (approveResult === "approved") {
-          logger.info(`Request fully approved by ${userName}. Exiting with success.`);
-          await client.chat.update({
-            ts: mainMessage.ts || "",
-            channel: channelId || "",
-            ...(hasPayload(approval.successMessagePayload)
-              ? approval.successMessagePayload
-              : mainMessagePayload),
-          });
-        } else if (approveResult === "remainApproval") {
-          logger.info(`Partial approval by ${userName}. ${state.remainingApprovalCount} more approvals needed.`);
-          await client.chat.update({
-            channel: channelId || "",
-            ts: mainMessage?.ts || "",
-            text: "",
-            blocks: replaceTrailingStatusBlocks(mainMessagePayload.blocks, state, buttons),
-          });
-        } else {
-          logger.warn(`Unexpected approval result: ${approveResult}`);
-        }
-      } catch (updateError) {
-        logger.error(`Failed to update message: ${updateError}`);
-        await safePostEphemeral(client, channelId || "", userId, "❌ Failed to update the approval message. Please try again.", logger);
+        if (result === "approved") await message.showApproved();
+        else if (result === "remainApproval") await message.showProgress();
+        else logger.warn(`Unexpected approval result: ${result}`);
+      } catch (err) {
+        logger.error(`Failed to update message: ${err}`);
+        await tell("❌ Failed to update the approval message. Please try again.");
       }
 
-      if (approveResult === "approved") {
-        exit(0);
-      }
-    } catch (error) {
-      logger.error(`Error in approval action handler: ${error}`);
-      const userId = body.user?.id;
-      const channelId = body.channel?.id;
-      if (userId && channelId) {
-        await safePostEphemeral(client, channelId, userId, "❌ An error occurred while processing your approval. Please try again.", logger);
-      }
+      if (result === "approved") exit(0);
+    } catch (err) {
+      logger.error(`Error in approval action handler: ${err}`);
+      await click?.tell("❌ An error occurred while processing your approval. Please try again.");
     }
   };
 }
 
-export function createRejectHandler(deps: HandlerDeps): ButtonHandler {
-  const { state, mainMessage, mainMessagePayload, buttons, approval, exit } = deps;
-
-  return async ({ ack, client, body, logger, action }) => {
+export function createRejectHandler({ state, message, runIdentity, exit }: HandlerDeps): ButtonHandler {
+  return async (args) => {
+    const { logger } = args;
+    let click: Click | null = null;
     try {
-      await ack();
-
-      if (!validateButtonClick(action, buttons.aid, logger, "reject")) return;
-
-      const { userId, userName, channelId } = extractUserContext(body);
-      logger.info(`Rejection request from user: ${userName} (${userId}) in channel: ${channelId}`);
-
-      if (!userId) {
-        logger.error("No user ID found in reject request body");
-        return;
-      }
+      click = await acceptClick(args, runIdentity, "reject");
+      if (!click) return;
+      const { userId, userName, tell } = click;
 
       if (!state.canReject(userId)) {
-        logger.warn(`Unauthorized rejection attempt by user: ${userName} (${userId})`);
-        await safePostEphemeral(client, channelId || "", userId, "You are not authorized to reject this request.", logger);
-        return;
+        logger.warn(`Unauthorized rejection attempt by ${userName} (${userId})`);
+        return tell("You are not authorized to reject this request.");
       }
-
       if (state.isFullyApproved) {
-        logger.info(`Rejection attempt by ${userName} after request was already approved`);
-        await safePostEphemeral(client, channelId || "", userId, "This request has already been approved and cannot be rejected.", logger);
-        return;
+        return tell("This request has already been approved and cannot be rejected.");
       }
 
       logger.info(`Request rejected by ${userName}. Exiting with failure.`);
-
-      await setQueuedState(
-        client,
-        channelId || "",
-        mainMessage.ts || "",
-        mainMessagePayload.blocks,
-        userId,
-        "reject",
-        logger,
-      );
-
+      await message.showQueued(userId, "reject");
       try {
-        await client.chat.update({
-          ts: mainMessage.ts || "",
-          channel: channelId || "",
-          ...(hasPayload(approval.failMessagePayload)
-            ? approval.failMessagePayload
-            : {
-                text: `❌ Request rejected by <@${userId}>`,
-                blocks: [...mainMessagePayload.blocks.slice(0, -2), renderRejectionBlock(userId)],
-              }),
-        });
-      } catch (updateError) {
-        logger.error(`Failed to update message with rejection: ${updateError}`);
-        await safePostEphemeral(client, channelId || "", userId, "❌ Failed to update the rejection message. The request will still be rejected.", logger);
+        await message.showRejected(userId);
+      } catch (err) {
+        logger.error(`Failed to update message with rejection: ${err}`);
+        await tell("❌ Failed to update the rejection message. The request will still be rejected.");
       }
-
       exit(1);
-    } catch (error) {
-      logger.error(`Error in rejection action handler: ${error}`);
-      const userId = body.user?.id;
-      const channelId = body.channel?.id;
-      if (userId && channelId) {
-        await safePostEphemeral(client, channelId, userId, "❌ An error occurred while processing your rejection. Please try again.", logger);
-      }
+    } catch (err) {
+      logger.error(`Error in rejection action handler: ${err}`);
+      await click?.tell("❌ An error occurred while processing your rejection. Please try again.");
       exit(1);
     }
   };

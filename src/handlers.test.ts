@@ -1,315 +1,170 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { ApprovalState } from "./state";
-import { createApproveHandler, createRejectHandler, HandlerDeps } from "./handlers";
 import type { ApprovalConfig } from "./config";
+import { createApproveHandler, createRejectHandler } from "./handlers";
+import { createApprovalMessage } from "./message";
+import { createFakeChat } from "./message/fake-chat";
+import type { Step } from "./step";
 
-interface Harness {
-  state: ApprovalState;
-  deps: HandlerDeps;
-  ack: ReturnType<typeof vi.fn>;
-  update: ReturnType<typeof vi.fn>;
-  postEphemeral: ReturnType<typeof vi.fn>;
-  exit: ReturnType<typeof vi.fn>;
-  client: any;
-  logger: {
-    info: ReturnType<typeof vi.fn>;
-    warn: ReturnType<typeof vi.fn>;
-    error: ReturnType<typeof vi.fn>;
-    debug: ReturnType<typeof vi.fn>;
-  };
-}
+const step: Step = {
+  stepId: "qa",
+  runIdentity: "RUN",
+  github: { actor: "a", serverUrl: "s", repository: "r", runId: "1", workflow: "w", runnerOs: "L", actionsUrl: "u" },
+};
 
-function makeApprovalConfig(overrides: Partial<ApprovalConfig> = {}): ApprovalConfig {
-  return {
+async function setup(opts: { required?: string[]; minimum?: number; config?: Partial<ApprovalConfig> } = {}) {
+  const config: ApprovalConfig = {
     baseMessageTs: "",
-    requiredApprovers: ["U1", "U2"],
-    minimumApprovalCount: 1,
+    requiredApprovers: opts.required ?? ["U1", "U2"],
+    minimumApprovalCount: opts.minimum ?? 1,
     baseMessagePayload: {},
     successMessagePayload: {},
     failMessagePayload: {},
-    ...overrides,
+    ...opts.config,
   };
-}
-
-function buildHarness(opts?: {
-  required?: string[];
-  minimum?: number;
-  approval?: Partial<ApprovalConfig>;
-  mainTs?: string;
-}): Harness {
-  const state = new ApprovalState({
-    requiredApprovers: opts?.required ?? ["U1", "U2"],
-    minimumApprovalCount: opts?.minimum ?? 1,
-  });
-
-  const update = vi.fn().mockResolvedValue({ ok: true });
-  const postEphemeral = vi.fn().mockResolvedValue({ ok: true });
-  const ack = vi.fn().mockResolvedValue(undefined);
+  const state = new ApprovalState(config);
+  const fake = createFakeChat();
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+  const message = createApprovalMessage({ chat: fake.chat, channelId: "C1", config, state, step, logger });
+  await message.publish();
+  fake.calls.length = 0;
   const exit = vi.fn();
-
-  const client = {
-    chat: { update, postEphemeral },
-  };
-
-  const logger = {
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
-  };
-
-  const deps: HandlerDeps = {
-    state,
-    mainMessage: { ts: opts?.mainTs ?? "1700.000" },
-    mainMessagePayload: {
-      blocks: [
-        { type: "section", text: { type: "mrkdwn", text: "header" } },
-        { type: "section", text: { type: "mrkdwn", text: "status placeholder" } },
-        { type: "actions", elements: [] },
-      ],
-    },
-    buttons: { aid: "AID", uniqueStepId: "step" },
-    approval: makeApprovalConfig(opts?.approval),
-    exit: exit as unknown as (code: number) => never,
-  };
-
-  return { state, deps, ack, update, postEphemeral, exit, client, logger };
-}
-
-function buttonAction(value = "AID") {
-  return { type: "button", value, action_id: "x" } as any;
-}
-
-function buildArgs(h: Harness, action: any, userOverride?: any) {
-  return {
-    ack: h.ack,
-    client: h.client,
-    body: {
-      user: userOverride === undefined ? { id: "U1", name: "alice" } : userOverride,
-      channel: { id: "C1" },
-    },
-    logger: h.logger,
-    action,
-  } as any;
-}
-
-beforeEach(() => {
-  vi.useRealTimers();
-});
-
-describe("createApproveHandler", () => {
-  it("calls ack and approves when a required user clicks; threshold met -> exit(0) and writes successMessage", async () => {
-    const h = buildHarness({
-      approval: { successMessagePayload: { text: "yay", blocks: [{ type: "section" }] } },
+  const deps = { state, message, runIdentity: "RUN", exit };
+  const ack = vi.fn();
+  const click = (handler: any, user: any = { id: "U1", name: "alice" }, value = "RUN", type = "button") =>
+    handler({
+      ack,
+      client: fake,
+      body: { user, channel: { id: "OTHER" } },
+      logger,
+      action: { type, value, action_id: "x" },
     });
+  return { state, fake, exit, deps, ack, click, logger };
+}
 
-    await createApproveHandler(h.deps)(buildArgs(h, buttonAction()));
+const updates = (fake: ReturnType<typeof createFakeChat>) => fake.of("update");
+const ephemerals = (fake: ReturnType<typeof createFakeChat>) => fake.of("postEphemeral").map((a) => a.text);
+
+describe("approve", () => {
+  it("final Approval: acks, shows queued then approved, exits 0", async () => {
+    const h = await setup({ config: { successMessagePayload: { text: "yay" } } });
+
+    await h.click(createApproveHandler(h.deps));
 
     expect(h.ack).toHaveBeenCalledOnce();
-    expect(h.update).toHaveBeenCalledTimes(2);
-    expect(h.update.mock.calls[1][0]).toMatchObject({
-      ts: "1700.000",
-      channel: "C1",
-      text: "yay",
-    });
-    expect(h.exit).toHaveBeenCalledExactlyOnceWith(0);
-    expect(h.state.isFullyApproved).toBe(true);
-  });
-
-  it("shows a queued state before the final approval update", async () => {
-    const h = buildHarness();
-    await createApproveHandler(h.deps)(buildArgs(h, buttonAction()));
-
-    const queued = h.update.mock.calls[0][0];
-    expect(queued.ts).toBe("1700.000");
-    expect(queued.channel).toBe("C1");
-    expect(queued.blocks).toHaveLength(3);
-    expect(queued.blocks[0]).toEqual(h.deps.mainMessagePayload.blocks[0]);
-    expect(queued.blocks[1]).toEqual(h.deps.mainMessagePayload.blocks[1]);
-    expect(queued.blocks[2].text.text).toMatch(/Queued approval.*<@U1>/);
-  });
-
-  it("falls back to mainMessagePayload when successMessagePayload is empty", async () => {
-    const h = buildHarness();
-    await createApproveHandler(h.deps)(buildArgs(h, buttonAction()));
-
-    const call = h.update.mock.calls[1][0];
-    expect(call.blocks).toEqual(h.deps.mainMessagePayload.blocks);
-    expect(call.text).toBeUndefined();
+    const [queued, approved] = updates(h.fake);
+    expect(JSON.stringify(queued.blocks)).toContain("Queued approval");
+    expect(approved).toMatchObject({ channel: "C1", ts: "1700.000", text: "yay" });
     expect(h.exit).toHaveBeenCalledExactlyOnceWith(0);
   });
 
-  it("on partial approval, replaces trailing status blocks and does NOT exit", async () => {
-    const h = buildHarness({ required: ["U1", "U2"], minimum: 2 });
-    await createApproveHandler(h.deps)(buildArgs(h, buttonAction()));
+  it("partial Approval: shows progress and does not exit", async () => {
+    const h = await setup({ minimum: 2 });
 
-    expect(h.update).toHaveBeenCalledTimes(2);
-    const call = h.update.mock.calls[1][0];
-    expect(call.blocks).toHaveLength(3);
-    expect(call.blocks[0]).toEqual(h.deps.mainMessagePayload.blocks[0]);
-    expect(call.blocks[1].text.text).toContain("Approvers: <@U1>");
+    await h.click(createApproveHandler(h.deps));
+
+    expect(JSON.stringify(updates(h.fake)[1].blocks)).toContain("Approve (1 needed)");
     expect(h.exit).not.toHaveBeenCalled();
   });
 
-  it("ignores clicks whose action.value !== aid and logs a warning", async () => {
-    const h = buildHarness();
-    await createApproveHandler(h.deps)(buildArgs(h, buttonAction("STALE")));
-
-    expect(h.ack).toHaveBeenCalledOnce();
-    expect(h.update).not.toHaveBeenCalled();
-    expect(h.exit).not.toHaveBeenCalled();
-    expect(h.logger.warn).toHaveBeenCalled();
-  });
-
-  it("ignores non-button action types", async () => {
-    const h = buildHarness();
-    await createApproveHandler(h.deps)(buildArgs(h, { type: "static_select", value: "AID" } as any));
-
-    expect(h.update).not.toHaveBeenCalled();
-    expect(h.logger.warn).toHaveBeenCalled();
-  });
-
-  it("returns silently when body.user.id is missing", async () => {
-    const h = buildHarness();
-    await createApproveHandler(h.deps)(buildArgs(h, buttonAction(), { name: "nope" }));
-
-    expect(h.update).not.toHaveBeenCalled();
-    expect(h.exit).not.toHaveBeenCalled();
-    expect(h.logger.error).toHaveBeenCalled();
-  });
-
-  it("sends ephemeral and short-circuits when user has already approved", async () => {
-    const h = buildHarness({ required: ["U1", "U2"], minimum: 2 });
-    h.state.approve("U1");
-
-    await createApproveHandler(h.deps)(buildArgs(h, buttonAction()));
-
-    expect(h.update).not.toHaveBeenCalled();
-    expect(h.postEphemeral).toHaveBeenCalledOnce();
-    expect(h.postEphemeral.mock.calls[0][0].text).toMatch(/already approved/i);
+  it("ignores clicks from another run", async () => {
+    const h = await setup();
+    await h.click(createApproveHandler(h.deps), undefined, "STALE");
+    expect(h.fake.calls).toHaveLength(0);
     expect(h.exit).not.toHaveBeenCalled();
   });
 
-  it("sends ephemeral and short-circuits when user is not an approver", async () => {
-    const h = buildHarness({ required: ["U2"] });
-    await createApproveHandler(h.deps)(buildArgs(h, buttonAction()));
+  it("ignores non-button actions", async () => {
+    const h = await setup();
+    await h.click(createApproveHandler(h.deps), undefined, "RUN", "static_select");
+    expect(h.fake.calls).toHaveLength(0);
+  });
 
-    expect(h.update).not.toHaveBeenCalled();
-    expect(h.postEphemeral).toHaveBeenCalledOnce();
-    expect(h.postEphemeral.mock.calls[0][0].text).toMatch(/not authorized/i);
+  it("ignores clicks with no user", async () => {
+    const h = await setup();
+    await h.click(createApproveHandler(h.deps), {});
+    expect(h.fake.calls).toHaveLength(0);
+  });
+
+  it("tells a user who already approved, without changing the message", async () => {
+    const h = await setup({ minimum: 2 });
+    const approve = createApproveHandler(h.deps);
+    await h.click(approve);
+    h.fake.calls.length = 0;
+
+    await h.click(approve);
+
+    expect(ephemerals(h.fake)).toEqual(["You have already approved this request."]);
+    expect(updates(h.fake)).toHaveLength(0);
+  });
+
+  it("refuses users who are not Required approvers", async () => {
+    const h = await setup();
+    await h.click(createApproveHandler(h.deps), { id: "U9" });
+    expect(ephemerals(h.fake)).toEqual(["You are not authorized to approve this request."]);
     expect(h.exit).not.toHaveBeenCalled();
   });
 
-  it("when client.chat.update throws on full approval, logs + posts ephemeral but still exits(0) since state is already approved", async () => {
-    const h = buildHarness();
-    h.update.mockRejectedValue(new Error("slack 5xx"));
-
-    await createApproveHandler(h.deps)(buildArgs(h, buttonAction()));
-
-    expect(h.logger.error).toHaveBeenCalled();
-    expect(h.postEphemeral).toHaveBeenCalledOnce();
+  it("still exits 0 when the approved update fails, after telling the user", async () => {
+    const h = await setup();
+    h.fake.fail("update");
+    await h.click(createApproveHandler(h.deps));
+    expect(ephemerals(h.fake)[0]).toContain("Failed to update the approval message");
     expect(h.exit).toHaveBeenCalledExactlyOnceWith(0);
   });
 
-  it("swallows postEphemeral errors", async () => {
-    const h = buildHarness({ required: ["U2"] });
-    h.postEphemeral.mockRejectedValueOnce(new Error("boom"));
-
-    await expect(
-      createApproveHandler(h.deps)(buildArgs(h, buttonAction())),
-    ).resolves.toBeUndefined();
+  it("survives a failing ephemeral post", async () => {
+    const h = await setup();
+    h.fake.fail("postEphemeral");
+    await expect(h.click(createApproveHandler(h.deps), { id: "U9" })).resolves.toBeUndefined();
     expect(h.logger.error).toHaveBeenCalled();
   });
 });
 
-describe("createRejectHandler", () => {
-  it("updates message with failMessagePayload and exits(1)", async () => {
-    const h = buildHarness({
-      approval: { failMessagePayload: { text: "denied", blocks: [{ type: "section" }] } },
-    });
+describe("reject", () => {
+  it("shows queued then rejected and exits 1", async () => {
+    const h = await setup();
 
-    await createRejectHandler(h.deps)(buildArgs(h, buttonAction()));
+    await h.click(createRejectHandler(h.deps), { id: "U2" });
 
-    expect(h.ack).toHaveBeenCalledOnce();
-    expect(h.update).toHaveBeenCalledTimes(2);
-    expect(h.update.mock.calls[1][0]).toMatchObject({
-      ts: "1700.000",
-      channel: "C1",
-      text: "denied",
-    });
+    const [queued, rejected] = updates(h.fake);
+    expect(JSON.stringify(queued.blocks)).toContain("Queued rejection");
+    expect(rejected.text).toBe("❌ Request rejected by <@U2>");
     expect(h.exit).toHaveBeenCalledExactlyOnceWith(1);
   });
 
-  it("shows a queued state before the final rejection update", async () => {
-    const h = buildHarness();
-    await createRejectHandler(h.deps)(buildArgs(h, buttonAction()));
-
-    const queued = h.update.mock.calls[0][0];
-    expect(queued.ts).toBe("1700.000");
-    expect(queued.channel).toBe("C1");
-    expect(queued.blocks).toHaveLength(3);
-    expect(queued.blocks[2].text.text).toMatch(/Queued rejection.*<@U1>/);
+  it("uses failMessagePayload when given", async () => {
+    const h = await setup({ config: { failMessagePayload: { text: "nope" } } });
+    await h.click(createRejectHandler(h.deps));
+    expect(updates(h.fake)[1]).toMatchObject({ text: "nope" });
   });
 
-  it("when failMessagePayload is empty, posts default rejection block and exits(1)", async () => {
-    const h = buildHarness();
-    await createRejectHandler(h.deps)(buildArgs(h, buttonAction()));
-
-    const call = h.update.mock.calls[1][0];
-    expect(call.text).toContain("<@U1>");
-    expect(call.blocks).toHaveLength(2);
-    expect(call.blocks[0]).toEqual(h.deps.mainMessagePayload.blocks[0]);
-    expect(call.blocks[1].text.text).toContain("Request Rejected");
-    expect(h.exit).toHaveBeenCalledExactlyOnceWith(1);
-  });
-
-  it("blocks unauthorized rejection with ephemeral and does NOT exit", async () => {
-    const h = buildHarness({ required: ["U2"] });
-    await createRejectHandler(h.deps)(buildArgs(h, buttonAction()));
-
-    expect(h.update).not.toHaveBeenCalled();
-    expect(h.postEphemeral).toHaveBeenCalledOnce();
-    expect(h.postEphemeral.mock.calls[0][0].text).toMatch(/not authorized/i);
+  it("refuses unauthorised users and does not exit", async () => {
+    const h = await setup();
+    await h.click(createRejectHandler(h.deps), { id: "U9" });
+    expect(ephemerals(h.fake)).toEqual(["You are not authorized to reject this request."]);
     expect(h.exit).not.toHaveBeenCalled();
   });
 
-  it("blocks rejection after full approval with ephemeral and does NOT exit", async () => {
-    const h = buildHarness();
+  it("refuses a Rejection after the request is Approved", async () => {
+    const h = await setup();
     h.state.approve("U1");
-
-    await createRejectHandler(h.deps)(buildArgs(h, buttonAction()));
-
-    expect(h.update).not.toHaveBeenCalled();
-    expect(h.postEphemeral).toHaveBeenCalledOnce();
-    expect(h.postEphemeral.mock.calls[0][0].text).toMatch(/already been approved/i);
+    await h.click(createRejectHandler(h.deps));
+    expect(ephemerals(h.fake)[0]).toContain("already been approved");
     expect(h.exit).not.toHaveBeenCalled();
   });
 
-  it("ignores stale-aid clicks and logs a warning", async () => {
-    const h = buildHarness();
-    await createRejectHandler(h.deps)(buildArgs(h, buttonAction("STALE")));
-
-    expect(h.update).not.toHaveBeenCalled();
-    expect(h.exit).not.toHaveBeenCalled();
-    expect(h.logger.warn).toHaveBeenCalled();
+  it("ignores clicks from another run", async () => {
+    const h = await setup();
+    await h.click(createRejectHandler(h.deps), undefined, "STALE");
+    expect(h.fake.calls).toHaveLength(0);
   });
 
-  it("when chat.update throws, still exits(1) after posting ephemeral", async () => {
-    const h = buildHarness();
-    h.update.mockRejectedValue(new Error("slack 5xx"));
-
-    await createRejectHandler(h.deps)(buildArgs(h, buttonAction()));
-
-    expect(h.postEphemeral).toHaveBeenCalledOnce();
+  it("still exits 1 when the rejected update fails", async () => {
+    const h = await setup();
+    h.fake.fail("update");
+    await h.click(createRejectHandler(h.deps));
+    expect(ephemerals(h.fake)[0]).toContain("will still be rejected");
     expect(h.exit).toHaveBeenCalledExactlyOnceWith(1);
-  });
-
-  it("returns silently when body.user.id is missing", async () => {
-    const h = buildHarness();
-    await createRejectHandler(h.deps)(buildArgs(h, buttonAction(), { name: "nope" }));
-
-    expect(h.update).not.toHaveBeenCalled();
-    expect(h.exit).not.toHaveBeenCalled();
-    expect(h.logger.error).toHaveBeenCalled();
   });
 });
